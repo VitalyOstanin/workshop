@@ -1,0 +1,82 @@
+#!/usr/bin/python3
+"""Save a clipboard token to a private file. Delete the file manually."""
+import os
+from pathlib import Path
+import select
+import subprocess
+import sys
+import tempfile
+import time
+
+
+MAX_BYTES = 16384
+TIMEOUT = 5
+
+
+def read_token():
+    if sys.platform == "darwin":
+        command = ["/usr/bin/pbpaste", "-Prefer", "txt"]
+    elif sys.platform.startswith("linux"):
+        command = ["wl-paste", "--no-newline", "--type", "text"]
+    else:
+        sys.exit("Only macOS and Linux with Wayland are supported.")
+    deadline = time.monotonic() + TIMEOUT
+    data = bytearray()
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        try:
+            # Allow two bytes for CRLF and one more to detect overflow.
+            while len(data) <= MAX_BYTES + 2:
+                left = deadline - time.monotonic()
+                if left <= 0 or not select.select([proc.stdout], [], [], left)[0]:
+                    sys.exit("Clipboard did not respond within 5 seconds.")
+                chunk = os.read(proc.stdout.fileno(), MAX_BYTES + 3 - len(data))
+                if not chunk:
+                    break
+                data.extend(chunk)
+            else:
+                sys.exit("Token exceeds 16 KiB.")
+            if proc.wait(timeout=max(0, deadline - time.monotonic())):
+                sys.exit("Could not read the clipboard.")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    data = data.removesuffix(b"\n").removesuffix(b"\r")
+    if len(data) > MAX_BYTES:
+        sys.exit("Token exceeds 16 KiB.")
+    if not data or not all(33 <= c <= 126 for c in data):
+        sys.exit("Expected one nonempty token of printable ASCII characters without whitespace.")
+    return data
+
+
+def main():
+    if len(sys.argv) != 1:
+        sys.exit(__doc__)
+    data = read_token()
+    os.umask(0o077)
+    directory = Path.home() / ".local" / "state" / "clip-token"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = directory.lstat()
+    if directory.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        sys.exit("The token directory must be owned by you and accessible only to you.")
+    fd, path = tempfile.mkstemp(dir=directory, prefix="token-")
+    try:
+        with os.fdopen(fd, "wb") as file:
+            file.write(data)
+    except OSError:
+        os.unlink(path)
+        raise
+    # Write directly so a closed pipe is detected before exit.
+    line = os.fsencode(path) + b"\n"
+    try:
+        if os.write(1, line) == len(line):
+            return
+    except OSError:
+        pass
+    sys.exit(f"Could not print the path to stdout. File saved at {path}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, subprocess.SubprocessError):
+        sys.exit("Could not read the clipboard or create the file.")
